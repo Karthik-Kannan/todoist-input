@@ -33,6 +33,9 @@ const cfg = {
   twilioWebhookUrl: process.env.TWILIO_WEBHOOK_URL || '',
   smsAllowedFrom: (process.env.SMS_ALLOWED_FROM || '').split(',').map(normalizePhone).filter(Boolean),
   smsReply: (process.env.SMS_REPLY || 'true') !== 'false',
+  // Telegram bot capture (free alternative to SMS, see README).
+  telegramSecret: process.env.TELEGRAM_WEBHOOK_SECRET || '',
+  telegramAllowed: (process.env.TELEGRAM_ALLOWED_USERS || '').split(',').map((s) => s.trim()).filter(Boolean),
 };
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -289,26 +292,57 @@ async function handleSms(req, res) {
     console.warn('Ignored text from a number not in SMS_ALLOWED_FROM');
     return sendTwiml(res, '');
   }
-  const note = String(params.Body || '').trim();
-  if (!note) return sendTwiml(res, 'That text was empty, so nothing was added.');
+  sendTwiml(res, await messageToTasks(params.Body));
+}
+
+// Shared by text-message channels: turn a message into tasks, return the reply text.
+async function messageToTasks(text) {
+  const note = String(text || '').trim();
+  if (!note) return 'That message was empty, so nothing was added.';
   try {
     const nowLocal = new Date().toLocaleString('en-US', { timeZone: cfg.timezone, dateStyle: 'full', timeStyle: 'short' });
     const projects = await getProjects();
     const tasks = await extractTasks(note, projects, nowLocal, cfg.timezone);
-    if (!tasks.length) return sendTwiml(res, 'No tasks found in that text, so nothing was added.');
-    sendTwiml(res, smsSummary(await createTasks(tasks, projects)));
+    if (!tasks.length) return 'No tasks found in that message, so nothing was added.';
+    return smsSummary(await createTasks(tasks, projects));
   } catch (err) {
     console.error(err);
-    sendTwiml(res, `Couldn't add that to Todoist: ${err.message}`.slice(0, 160));
+    return `Couldn't add that to Todoist: ${err.message}`.slice(0, 160);
   }
+}
+
+// ---------- Telegram bot webhook ----------
+// Replies by returning a sendMessage call in the webhook response, so no bot token is needed here.
+// https://core.telegram.org/bots/api#making-requests-when-getting-updates
+async function handleTelegram(req, res) {
+  if (!cfg.telegramSecret) return send(res, 503, { error: 'Telegram capture is off: set TELEGRAM_WEBHOOK_SECRET' });
+  const given = Buffer.from(String(req.headers['x-telegram-bot-api-secret-token'] || ''));
+  const want = Buffer.from(cfg.telegramSecret);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return send(res, 403, { error: 'Bad secret token' });
+  const update = JSON.parse((await readBody(req, 1024 * 1024)).toString('utf8') || '{}');
+  const msg = update.message;
+  // Always answer 200, otherwise Telegram keeps retrying the same update.
+  if (!msg || !msg.chat || !msg.from) return send(res, 200, {});
+  const reply = (text) => send(res, 200, { method: 'sendMessage', chat_id: msg.chat.id, text, reply_to_message_id: msg.message_id });
+  const userId = String(msg.from.id);
+  if (!cfg.telegramAllowed.includes(userId)) {
+    console.warn(`Ignored Telegram message from user ${userId}`);
+    // Until you've added yourself, tell the sender their id so setup is easy. Nothing is added either way.
+    return cfg.telegramAllowed.length ? send(res, 200, {})
+      : reply(`Your Telegram user id is ${userId}. Add it to TELEGRAM_ALLOWED_USERS in Vercel and redeploy.`);
+  }
+  if (typeof msg.text !== 'string') return reply('Send me a text message and I will add it to Todoist.');
+  if (/^\/start\b/.test(msg.text)) return reply('Send me anything to do and I will add it to Todoist.');
+  reply(await messageToTasks(msg.text));
 }
 
 // API router. Used by the local server below and by the Vercel functions in api/.
 async function handleApi(req, res) {
   try {
     const url = new URL(req.url, 'http://x');
-    // Twilio can't send the passcode; this route checks Twilio's signature and your number instead.
+    // Twilio/Telegram can't send the passcode; these routes check the sender's signature/secret and your number or user id instead.
     if (req.method === 'POST' && url.pathname === '/api/sms') return await handleSms(req, res);
+    if (req.method === 'POST' && url.pathname === '/api/telegram') return await handleTelegram(req, res);
     if (cfg.passcode && req.headers['x-passcode'] !== cfg.passcode) return send(res, 401, { error: 'Wrong passcode' });
     if (req.method === 'GET' && url.pathname === '/api/ping') return send(res, 200, { ok: true });
     if (req.method === 'POST' && url.pathname === '/api/jot') return await handleJot(req, res);

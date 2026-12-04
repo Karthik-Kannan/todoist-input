@@ -51,7 +51,29 @@ Any other Node host works too (Render, Railway, Fly.io): start command `node ser
 - **Long-press the icon** for "Record" and "Type" shortcuts, which can be dragged onto the home screen.
 - Opening it, or switching back to it, always starts a fresh recording.
 
-## Text it a task (works with Android Auto)
+## Message it on Telegram (free, works with Android Auto)
+
+A Telegram bot is a free way to send the jotter notes by message. Each message becomes Todoist tasks and the bot
+replies with what it added. In the car, Android Auto reads the bot's replies aloud and lets you answer by voice, and
+you can try **"Hey Google, send a Telegram message to Jotter"**. Whether Assistant finds a bot by name varies by
+phone, so test it parked; replying to the bot's last message by voice works either way.
+
+1. **Create the bot.** In Telegram, message **@BotFather**, send `/newbot`, name it `Jotter`, and pick a username
+   ending in `bot`. BotFather gives you a bot token. Keep it private; you only use it in step 3.
+2. **Add environment variables in Vercel**, then redeploy:
+   - `TELEGRAM_WEBHOOK_SECRET`: a long random string you make up (letters, digits, `_` and `-`).
+   - `JOTTER_TIMEZONE`: your timezone, e.g. `Asia/Kolkata`.
+3. **Connect the bot to the jotter.** Open this URL in your browser, with your values filled in:
+   `https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<your-app>.vercel.app/api/telegram&secret_token=<TELEGRAM_WEBHOOK_SECRET>&allowed_updates=["message"]`
+   It should say `"Webhook was set"`.
+4. **Lock it to you.** Message your bot anything. Because no one is allowed yet, it replies with your Telegram user id
+   and adds nothing. Put that number in `TELEGRAM_ALLOWED_USERS` in Vercel and redeploy. From then on it only
+   accepts your messages and ignores everyone else silently.
+5. Send it "call the dentist friday". It replies `Added: Call the dentist (Home, Fri)`.
+
+Security: `/api/telegram` checks the secret Telegram sends with every request, plus your user id.
+
+## Text it a task by SMS (paid, via Twilio)
 
 Give the jotter its own phone number. Every text you send it becomes Todoist tasks, and it texts back what
 it added. In the car with Android Auto, just say **"Hey Google, text Jotter buy milk tomorrow"**.

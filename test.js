@@ -39,7 +39,8 @@ const mock = http.createServer((req, res) => {
 mock.listen(0, async () => {
   const base = `http://localhost:${mock.address().port}`;
   Object.assign(process.env, { TODOIST_API_TOKEN: 'x', TODOIST_API_URL: base + '/todoist', LLM_BASE_URL: base + '/ai', LLM_API_KEY: 'k', APP_PASSCODE: 'secret',
-    TWILIO_AUTH_TOKEN: 'twtoken', SMS_ALLOWED_FROM: '+1 (555) 010-0001', JOTTER_TIMEZONE: 'America/New_York' });
+    TWILIO_AUTH_TOKEN: 'twtoken', SMS_ALLOWED_FROM: '+1 (555) 010-0001', JOTTER_TIMEZONE: 'America/New_York',
+    TELEGRAM_WEBHOOK_SECRET: 'tgsecret', TELEGRAM_ALLOWED_USERS: '42' });
   const { server, twilioSignature } = require('./server');
   server.listen(0, async () => {
     const app = `http://localhost:${server.address().port}`;
@@ -90,6 +91,26 @@ mock.listen(0, async () => {
       assert.strictEqual(stranger.status, 200);
       assert(!stranger.text.includes('<Message>'), 'no reply to unknown numbers');
       assert.strictEqual(created.length, before + 3, 'unknown numbers add nothing');
+
+      // Telegram bot: secret header + allowed user id, reply via the webhook response.
+      const tg = async (from, text, secret = 'tgsecret') => {
+        const r = await fetch(app + '/api/telegram', { method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': secret },
+          body: JSON.stringify({ update_id: 1, message: { message_id: 7, from: { id: from }, chat: { id: 900 + from }, text } }) });
+        return { status: r.status, body: await r.json() };
+      };
+      const tgBefore = created.length;
+      const tok = await tg(42, 'buy milk tomorrow');
+      assert.strictEqual(tok.status, 200);
+      assert.strictEqual(created.length, tgBefore + 3, 'Telegram message became tasks');
+      assert.strictEqual(tok.body.method, 'sendMessage');
+      assert.strictEqual(tok.body.chat_id, 942);
+      assert(tok.body.text.startsWith('Added 3: Email Sarah the Q3 deck (Work, friday)'), tok.body.text);
+      assert.strictEqual((await tg(42, 'x', 'wrong')).status, 403, 'bad Telegram secret rejected');
+      const tstranger = await tg(13, 'buy milk');
+      assert.strictEqual(tstranger.status, 200);
+      assert.deepStrictEqual(tstranger.body, {}, 'no reply to unknown Telegram users');
+      assert.strictEqual(created.length, tgBefore + 3, 'unknown Telegram users add nothing');
 
       // A 200 without a task id (e.g. a redirected request) must be reported as a failure, not success.
       noId = true;
