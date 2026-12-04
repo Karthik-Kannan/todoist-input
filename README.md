@@ -51,6 +51,35 @@ Any other Node host works too (Render, Railway, Fly.io): start command `node ser
 - **Long-press the icon** for "Record" and "Type" shortcuts, which can be dragged onto the home screen.
 - Opening it, or switching back to it, always starts a fresh recording.
 
+## Text it a task (works with Android Auto)
+
+Give the jotter its own phone number. Every text you send it becomes Todoist tasks, and it texts back what
+it added. In the car with Android Auto, just say **"Hey Google, text Jotter buy milk tomorrow"**.
+
+You set this up yourself in Twilio and Vercel. Never paste the auth token in chat.
+
+1. **Get a number.** Sign up at twilio.com, then **Phone Numbers > Manage > Buy a number** and pick one with
+   SMS. A US local number is about $1.15/month plus about $0.008 per text in and out.
+2. **US numbers: register for sending.** US carriers block texts *from* unregistered numbers, so the confirmation
+   reply needs an A2P 10DLC registration. For personal use pick **Sole Proprietor** under
+   **Messaging > Regulatory Compliance** (a one-time fee and a few days' review). Until it's approved, tasks still get
+   added from your texts; you just won't get the reply. You can set `SMS_REPLY=false` to skip replies entirely.
+3. **Point the number at the jotter.** On the number's page, under **Messaging Configuration > A message comes in**,
+   choose **Webhook**, enter `https://<your-app>.vercel.app/api/sms`, method **HTTP POST**, and save.
+4. **Add environment variables in Vercel** (Settings > Environment Variables), then redeploy:
+   - `TWILIO_AUTH_TOKEN`: Twilio Console > Account Info > Auth Token.
+   - `SMS_ALLOWED_FROM`: your mobile number in `+countrycode` format, e.g. `+15551234567`. Texts from any other
+     number are ignored with no reply.
+   - `JOTTER_TIMEZONE`: your timezone, e.g. `America/New_York`, so "tomorrow 5pm" means your tomorrow.
+5. **Save the number as a contact named "Jotter"** on your phone, so Google Assistant can find it by name.
+6. Text it "call the dentist friday". You should get back something like
+   `Added: Call the dentist (Home, Fri)`.
+
+Security: `/api/sms` doesn't use the app passcode (Twilio can't send it). Instead it checks Twilio's signature
+on every request using your auth token, and only accepts texts from `SMS_ALLOWED_FROM`. If you use a custom domain
+and see 403 errors in Twilio's logs, set `TWILIO_WEBHOOK_URL` to the exact URL you entered in Twilio.
+Twilio waits 15 seconds for a reply; the AI step usually takes a few, and the task is still created if it runs over.
+
 ## 4. Switching the AI model
 
 The AI step talks to any OpenAI-compatible API, so switching is just three env vars:
