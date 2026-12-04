@@ -3,6 +3,7 @@
 'use strict';
 
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -26,6 +27,15 @@ const cfg = {
   sttBase: (process.env.STT_BASE_URL || process.env.LLM_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/$/, ''),
   sttKey: process.env.STT_API_KEY || process.env.LLM_API_KEY || '',
   sttModel: process.env.STT_MODEL || 'whisper-large-v3-turbo',
+  // Text-message capture via Twilio (see README). Vercel reserves TZ, hence JOTTER_TIMEZONE.
+  timezone: process.env.JOTTER_TIMEZONE || process.env.TZ || 'UTC',
+  twilioAuthToken: process.env.TWILIO_AUTH_TOKEN || '',
+  twilioWebhookUrl: process.env.TWILIO_WEBHOOK_URL || '',
+  smsAllowedFrom: (process.env.SMS_ALLOWED_FROM || '').split(',').map(normalizePhone).filter(Boolean),
+  smsReply: (process.env.SMS_REPLY || 'true') !== 'false',
+  // Telegram bot capture (free alternative to SMS, see README).
+  telegramSecret: process.env.TELEGRAM_WEBHOOK_SECRET || '',
+  telegramAllowed: (process.env.TELEGRAM_ALLOWED_USERS || '').split(',').map((s) => s.trim()).filter(Boolean),
 };
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -226,10 +236,113 @@ async function handleJot(req, res) {
   send(res, 200, { transcript: note, tasks: created });
 }
 
+// ---------- Text messages (Twilio inbound SMS webhook) ----------
+function normalizePhone(n) {
+  const digits = String(n || '').replace(/[^0-9]/g, '');
+  return digits ? '+' + digits : '';
+}
+
+// https://www.twilio.com/docs/usage/webhooks/webhooks-security
+// Signature = base64(HMAC-SHA1(authToken, fullUrl + each POST param name+value, sorted by name)).
+function twilioSignature(authToken, url, params) {
+  const data = url + Object.keys(params).sort().map((k) => k + params[k]).join('');
+  return crypto.createHmac('sha1', authToken).update(Buffer.from(data, 'utf8')).digest('base64');
+}
+
+function validTwilioSignature(req, params) {
+  const given = String(req.headers['x-twilio-signature'] || '');
+  if (!given || !cfg.twilioAuthToken) return false;
+  // Behind Vercel's proxy, rebuild the public URL Twilio called (or use TWILIO_WEBHOOK_URL if set).
+  const proto = String(req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http')).split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const urls = cfg.twilioWebhookUrl ? [cfg.twilioWebhookUrl] : [`${proto}://${host}${req.url}`];
+  const a = Buffer.from(given);
+  return urls.some((u) => {
+    const b = Buffer.from(twilioSignature(cfg.twilioAuthToken, u, params));
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  });
+}
+
+function xmlEscape(s) {
+  return String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
+}
+
+function sendTwiml(res, reply) {
+  res.writeHead(200, { 'Content-Type': 'text/xml' });
+  res.end('<?xml version="1.0" encoding="UTF-8"?><Response>' +
+    (reply && cfg.smsReply ? `<Message>${xmlEscape(reply.slice(0, 320))}</Message>` : '') + '</Response>');
+}
+
+function smsSummary(tasks) {
+  const parts = tasks.map((t) => {
+    const extra = [t.project, t.due].filter(Boolean).join(', ');
+    return extra ? `${t.content} (${extra})` : t.content;
+  });
+  return `Added${tasks.length > 1 ? ` ${tasks.length}` : ''}: ${parts.join('; ')}`;
+}
+
+async function handleSms(req, res) {
+  if (!cfg.twilioAuthToken || !cfg.smsAllowedFrom.length) {
+    return send(res, 503, { error: 'Text capture is off: set TWILIO_AUTH_TOKEN and SMS_ALLOWED_FROM' });
+  }
+  const params = Object.fromEntries(new URLSearchParams((await readBody(req, 64 * 1024)).toString('utf8')));
+  if (!validTwilioSignature(req, params)) return send(res, 403, { error: 'Bad Twilio signature' });
+  // Silently ignore anyone but you: no reply, so strangers can't run up your SMS bill.
+  if (!cfg.smsAllowedFrom.includes(normalizePhone(params.From))) {
+    console.warn('Ignored text from a number not in SMS_ALLOWED_FROM');
+    return sendTwiml(res, '');
+  }
+  sendTwiml(res, await messageToTasks(params.Body));
+}
+
+// Shared by text-message channels: turn a message into tasks, return the reply text.
+async function messageToTasks(text) {
+  const note = String(text || '').trim();
+  if (!note) return 'That message was empty, so nothing was added.';
+  try {
+    const nowLocal = new Date().toLocaleString('en-US', { timeZone: cfg.timezone, dateStyle: 'full', timeStyle: 'short' });
+    const projects = await getProjects();
+    const tasks = await extractTasks(note, projects, nowLocal, cfg.timezone);
+    if (!tasks.length) return 'No tasks found in that message, so nothing was added.';
+    return smsSummary(await createTasks(tasks, projects));
+  } catch (err) {
+    console.error(err);
+    return `Couldn't add that to Todoist: ${err.message}`.slice(0, 160);
+  }
+}
+
+// ---------- Telegram bot webhook ----------
+// Replies by returning a sendMessage call in the webhook response, so no bot token is needed here.
+// https://core.telegram.org/bots/api#making-requests-when-getting-updates
+async function handleTelegram(req, res) {
+  if (!cfg.telegramSecret) return send(res, 503, { error: 'Telegram capture is off: set TELEGRAM_WEBHOOK_SECRET' });
+  const given = Buffer.from(String(req.headers['x-telegram-bot-api-secret-token'] || ''));
+  const want = Buffer.from(cfg.telegramSecret);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return send(res, 403, { error: 'Bad secret token' });
+  const update = JSON.parse((await readBody(req, 1024 * 1024)).toString('utf8') || '{}');
+  const msg = update.message;
+  // Always answer 200, otherwise Telegram keeps retrying the same update.
+  if (!msg || !msg.chat || !msg.from) return send(res, 200, {});
+  const reply = (text) => send(res, 200, { method: 'sendMessage', chat_id: msg.chat.id, text, reply_to_message_id: msg.message_id });
+  const userId = String(msg.from.id);
+  if (!cfg.telegramAllowed.includes(userId)) {
+    console.warn(`Ignored Telegram message from user ${userId}`);
+    // Until you've added yourself, tell the sender their id so setup is easy. Nothing is added either way.
+    return cfg.telegramAllowed.length ? send(res, 200, {})
+      : reply(`Your Telegram user id is ${userId}. Add it to TELEGRAM_ALLOWED_USERS in Vercel and redeploy.`);
+  }
+  if (typeof msg.text !== 'string') return reply('Send me a text message and I will add it to Todoist.');
+  if (/^\/start\b/.test(msg.text)) return reply('Send me anything to do and I will add it to Todoist.');
+  reply(await messageToTasks(msg.text));
+}
+
 // API router. Used by the local server below and by the Vercel functions in api/.
 async function handleApi(req, res) {
   try {
     const url = new URL(req.url, 'http://x');
+    // Twilio/Telegram can't send the passcode; these routes check the sender's signature/secret and your number or user id instead.
+    if (req.method === 'POST' && url.pathname === '/api/sms') return await handleSms(req, res);
+    if (req.method === 'POST' && url.pathname === '/api/telegram') return await handleTelegram(req, res);
     if (cfg.passcode && req.headers['x-passcode'] !== cfg.passcode) return send(res, 401, { error: 'Wrong passcode' });
     if (req.method === 'GET' && url.pathname === '/api/ping') return send(res, 200, { ok: true });
     if (req.method === 'POST' && url.pathname === '/api/jot') return await handleJot(req, res);
@@ -273,4 +386,4 @@ if (require.main === module) {
   server.listen(cfg.port, () => console.log(`Jotter running on http://localhost:${cfg.port}  (LLM: ${cfg.llmModel} @ ${cfg.llmBase})`));
 }
 
-module.exports = { server, handleApi, parseJsonLoose };
+module.exports = { server, handleApi, parseJsonLoose, twilioSignature };

@@ -38,8 +38,10 @@ const mock = http.createServer((req, res) => {
 
 mock.listen(0, async () => {
   const base = `http://localhost:${mock.address().port}`;
-  Object.assign(process.env, { TODOIST_API_TOKEN: 'x', TODOIST_API_URL: base + '/todoist', LLM_BASE_URL: base + '/ai', LLM_API_KEY: 'k', APP_PASSCODE: 'secret' });
-  const { server } = require('./server');
+  Object.assign(process.env, { TODOIST_API_TOKEN: 'x', TODOIST_API_URL: base + '/todoist', LLM_BASE_URL: base + '/ai', LLM_API_KEY: 'k', APP_PASSCODE: 'secret',
+    TWILIO_AUTH_TOKEN: 'twtoken', SMS_ALLOWED_FROM: '+1 (555) 010-0001', JOTTER_TIMEZONE: 'America/New_York',
+    TELEGRAM_WEBHOOK_SECRET: 'tgsecret', TELEGRAM_ALLOWED_USERS: '42' });
+  const { server, twilioSignature } = require('./server');
   server.listen(0, async () => {
     const app = `http://localhost:${server.address().port}`;
     try {
@@ -67,6 +69,48 @@ mock.listen(0, async () => {
       const u = await fetch(app + '/api/undo', { method: 'POST', headers: { 'X-Passcode': 'secret', 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: ['t1', 't2'] }) });
       assert.strictEqual(u.status, 200); assert.deepStrictEqual(deleted, ['t1', 't2']);
       assert(data.tasks[0].url.endsWith('/task/t1'), 'task link returned');
+
+      // Text messages via Twilio: signed, from the allowed number, no passcode needed.
+      const sms = async (params, { sign = true, token = 'twtoken' } = {}) => {
+        const url = app + '/api/sms';
+        const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+        if (sign) headers['X-Twilio-Signature'] = twilioSignature(token, url, params);
+        const r = await fetch(url, { method: 'POST', headers, body: new URLSearchParams(params).toString() });
+        return { status: r.status, text: await r.text() };
+      };
+      const before = created.length;
+      const ok = await sms({ From: '+15550100001', To: '+15550199999', Body: 'buy milk tomorrow & call mom', MessageSid: 'SM1' });
+      assert.strictEqual(ok.status, 200, ok.text);
+      assert.strictEqual(created.length, before + 3, 'texted note became tasks');
+      assert(llmRequest.messages[1].content === 'buy milk tomorrow & call mom', 'SMS body sent to the LLM');
+      assert(llmRequest.messages[0].content.includes('America/New_York'), 'JOTTER_TIMEZONE used for texts');
+      assert(ok.text.includes('<Message>Added 3: Email Sarah the Q3 deck (Work, friday); Buy milk (Home, tomorrow)'), ok.text);
+      assert.strictEqual((await sms({ From: '+15550100001', Body: 'x' }, { token: 'wrong' })).status, 403, 'bad signature rejected');
+      assert.strictEqual((await sms({ From: '+15550100001', Body: 'x' }, { sign: false })).status, 403, 'unsigned rejected');
+      const stranger = await sms({ From: '+15550177777', Body: 'buy milk' });
+      assert.strictEqual(stranger.status, 200);
+      assert(!stranger.text.includes('<Message>'), 'no reply to unknown numbers');
+      assert.strictEqual(created.length, before + 3, 'unknown numbers add nothing');
+
+      // Telegram bot: secret header + allowed user id, reply via the webhook response.
+      const tg = async (from, text, secret = 'tgsecret') => {
+        const r = await fetch(app + '/api/telegram', { method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': secret },
+          body: JSON.stringify({ update_id: 1, message: { message_id: 7, from: { id: from }, chat: { id: 900 + from }, text } }) });
+        return { status: r.status, body: await r.json() };
+      };
+      const tgBefore = created.length;
+      const tok = await tg(42, 'buy milk tomorrow');
+      assert.strictEqual(tok.status, 200);
+      assert.strictEqual(created.length, tgBefore + 3, 'Telegram message became tasks');
+      assert.strictEqual(tok.body.method, 'sendMessage');
+      assert.strictEqual(tok.body.chat_id, 942);
+      assert(tok.body.text.startsWith('Added 3: Email Sarah the Q3 deck (Work, friday)'), tok.body.text);
+      assert.strictEqual((await tg(42, 'x', 'wrong')).status, 403, 'bad Telegram secret rejected');
+      const tstranger = await tg(13, 'buy milk');
+      assert.strictEqual(tstranger.status, 200);
+      assert.deepStrictEqual(tstranger.body, {}, 'no reply to unknown Telegram users');
+      assert.strictEqual(created.length, tgBefore + 3, 'unknown Telegram users add nothing');
 
       // A 200 without a task id (e.g. a redirected request) must be reported as a failure, not success.
       noId = true;

@@ -51,6 +51,57 @@ Any other Node host works too (Render, Railway, Fly.io): start command `node ser
 - **Long-press the icon** for "Record" and "Type" shortcuts, which can be dragged onto the home screen.
 - Opening it, or switching back to it, always starts a fresh recording.
 
+## Message it on Telegram (free, works with Android Auto)
+
+A Telegram bot is a free way to send the jotter notes by message. Each message becomes Todoist tasks and the bot
+replies with what it added. In the car, Android Auto reads the bot's replies aloud and lets you answer by voice, and
+you can try **"Hey Google, send a Telegram message to Jotter"**. Whether Assistant finds a bot by name varies by
+phone, so test it parked; replying to the bot's last message by voice works either way.
+
+1. **Create the bot.** In Telegram, message **@BotFather**, send `/newbot`, name it `Jotter`, and pick a username
+   ending in `bot`. BotFather gives you a bot token. Keep it private; you only use it in step 3.
+2. **Add environment variables in Vercel**, then redeploy:
+   - `TELEGRAM_WEBHOOK_SECRET`: a long random string you make up (letters, digits, `_` and `-`).
+   - `JOTTER_TIMEZONE`: your timezone, e.g. `Asia/Kolkata`.
+3. **Connect the bot to the jotter.** Open this URL in your browser, with your values filled in:
+   `https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://<your-app>.vercel.app/api/telegram&secret_token=<TELEGRAM_WEBHOOK_SECRET>&allowed_updates=["message"]`
+   It should say `"Webhook was set"`.
+4. **Lock it to you.** Message your bot anything. Because no one is allowed yet, it replies with your Telegram user id
+   and adds nothing. Put that number in `TELEGRAM_ALLOWED_USERS` in Vercel and redeploy. From then on it only
+   accepts your messages and ignores everyone else silently.
+5. Send it "call the dentist friday". It replies `Added: Call the dentist (Home, Fri)`.
+
+Security: `/api/telegram` checks the secret Telegram sends with every request, plus your user id.
+
+## Text it a task by SMS (paid, via Twilio)
+
+Give the jotter its own phone number. Every text you send it becomes Todoist tasks, and it texts back what
+it added. In the car with Android Auto, just say **"Hey Google, text Jotter buy milk tomorrow"**.
+
+You set this up yourself in Twilio and Vercel. Never paste the auth token in chat.
+
+1. **Get a number.** Sign up at twilio.com, then **Phone Numbers > Manage > Buy a number** and pick one with
+   SMS. A US local number is about $1.15/month plus about $0.008 per text in and out.
+2. **US numbers: register for sending.** US carriers block texts *from* unregistered numbers, so the confirmation
+   reply needs an A2P 10DLC registration. For personal use pick **Sole Proprietor** under
+   **Messaging > Regulatory Compliance** (a one-time fee and a few days' review). Until it's approved, tasks still get
+   added from your texts; you just won't get the reply. You can set `SMS_REPLY=false` to skip replies entirely.
+3. **Point the number at the jotter.** On the number's page, under **Messaging Configuration > A message comes in**,
+   choose **Webhook**, enter `https://<your-app>.vercel.app/api/sms`, method **HTTP POST**, and save.
+4. **Add environment variables in Vercel** (Settings > Environment Variables), then redeploy:
+   - `TWILIO_AUTH_TOKEN`: Twilio Console > Account Info > Auth Token.
+   - `SMS_ALLOWED_FROM`: your mobile number in `+countrycode` format, e.g. `+15551234567`. Texts from any other
+     number are ignored with no reply.
+   - `JOTTER_TIMEZONE`: your timezone, e.g. `America/New_York`, so "tomorrow 5pm" means your tomorrow.
+5. **Save the number as a contact named "Jotter"** on your phone, so Google Assistant can find it by name.
+6. Text it "call the dentist friday". You should get back something like
+   `Added: Call the dentist (Home, Fri)`.
+
+Security: `/api/sms` doesn't use the app passcode (Twilio can't send it). Instead it checks Twilio's signature
+on every request using your auth token, and only accepts texts from `SMS_ALLOWED_FROM`. If you use a custom domain
+and see 403 errors in Twilio's logs, set `TWILIO_WEBHOOK_URL` to the exact URL you entered in Twilio.
+Twilio waits 15 seconds for a reply; the AI step usually takes a few, and the task is still created if it runs over.
+
 ## 4. Switching the AI model
 
 The AI step talks to any OpenAI-compatible API, so switching is just three env vars:
