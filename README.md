@@ -2,7 +2,7 @@
 
 Open the app and it starts recording. Tap when you're done. Your note is transcribed, split into
 one or more tasks, each task gets a priority, a due date (if you mentioned timing) and the best-matching
-Todoist project, and the tasks are created. An Undo button removes the batch if it got something wrong.
+Todoist project, and the tasks are created. An × next to each task deletes just that one, and "Undo all" removes the whole batch.
 You can also type a note instead of speaking.
 
 It's a small web app (installable to your phone's home screen) with a tiny Node server that holds your keys.
